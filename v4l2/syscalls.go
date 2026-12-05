@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"sync"
 	"unsafe"
 
 	sys "golang.org/x/sys/unix"
@@ -87,17 +88,47 @@ func WriteDevice(fd uintptr, buf []byte) (int, error) {
 	return n, nil
 }
 
-// ioctlSyscall invokes the Linux ioctl syscall. Swapped in unit tests to simulate
-// kernel responses without requiring V4L2 hardware.
-var ioctlSyscall = func(fd, req uintptr, arg unsafe.Pointer) sys.Errno {
-	_, _, errno := sys.Syscall(sys.SYS_IOCTL, fd, req, uintptr(arg))
+// ioctlSyscall invokes the Linux ioctl syscall. When nil (production), ioctl calls
+// sys.Syscall directly so the compiler's //go:noescape rules keep arguments on the stack.
+// Swapped in unit tests to simulate kernel responses without requiring V4L2 hardware.
+var (
+	ioctlSyscall func(fd, req uintptr, arg unsafe.Pointer) sys.Errno
+	ioctlMockMu  sync.Mutex
+	ioctlMockBuf [512]uint64
+)
+
+func callIoctlMock(fn func(fd, req uintptr, arg unsafe.Pointer) sys.Errno, fd, req uintptr, arg unsafe.Pointer) sys.Errno {
+	size := (req >> 16) & 0x3fff
+	if arg == nil || size == 0 {
+		return fn(fd, req, nil)
+	}
+
+	ioctlMockMu.Lock()
+	defer ioctlMockMu.Unlock()
+
+	ptr := unsafe.Pointer(&ioctlMockBuf[0])
+	if int(size) > len(ioctlMockBuf)*8 {
+		words := make([]uint64, (size+7)/8)
+		ptr = unsafe.Pointer(&words[0])
+	}
+
+	src := unsafe.Slice((*byte)(arg), size)
+	dst := unsafe.Slice((*byte)(ptr), size)
+	copy(dst, src)
+	errno := fn(fd, req, ptr)
+	copy(src, dst)
 	return errno
 }
 
 // ioctl is a wrapper for Syscall(SYS_IOCTL)
 func ioctl(fd, req uintptr, arg unsafe.Pointer) (err sys.Errno) {
 	for {
-		errno := ioctlSyscall(fd, req, arg)
+		var errno sys.Errno
+		if fn := ioctlSyscall; fn != nil {
+			errno = callIoctlMock(fn, fd, req, arg)
+		} else {
+			_, _, errno = sys.Syscall(sys.SYS_IOCTL, fd, req, uintptr(arg))
+		}
 		switch errno {
 		case 0:
 			return 0

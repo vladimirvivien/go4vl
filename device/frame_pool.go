@@ -5,6 +5,32 @@ import (
 	"sync/atomic"
 )
 
+// PooledBuffer is a zero-allocation handle to a buffer checked out from a FramePool.
+// Call Bytes to access the slice and Release to return it to the pool.
+type PooledBuffer struct {
+	pool     *FramePool
+	data     []byte
+	released bool
+}
+
+// Bytes returns the underlying pooled byte slice, or nil after Release has been called.
+func (pb *PooledBuffer) Bytes() []byte {
+	if pb == nil || pb.released {
+		return nil
+	}
+	return pb.data
+}
+
+// Release returns the buffer to its originating FramePool.
+// Calling Release on a nil or already-released PooledBuffer is a safe no-op.
+func (pb *PooledBuffer) Release() {
+	if pb == nil || pb.released || pb.pool == nil {
+		return
+	}
+	pb.released = true
+	pb.pool.putBuffer(pb)
+}
+
 // FramePool manages a pool of reusable byte buffers for video frames.
 // It reduces memory allocations and GC pressure by reusing buffers across frames.
 //
@@ -12,18 +38,23 @@ import (
 //
 // # Usage
 //
-// The pool is typically used internally by Device, but can be created manually:
+// For zero-allocation callers, use GetBuffer and Release:
 //
-//	pool := NewFramePool(1024 * 1024)  // 1MB initial capacity
-//	buf := pool.Get(640 * 480 * 2)     // Get buffer for YUYV frame
-//	// ... use buffer ...
-//	pool.Put(buf)                       // Return to pool
+//	pool := NewFramePool(1024 * 1024)
+//	pb := pool.GetBuffer(640 * 480 * 2)
+//	// ... use pb.Bytes() ...
+//	pb.Release()
+//
+// Slice-based Get and Put remain available for compatibility:
+//
+//	buf := pool.Get(640 * 480 * 2)
+//	// ... use buf ...
+//	pool.Put(buf)
 //
 // # Performance Characteristics
 //
-// - Get() operations reuse existing buffers when available
+// - GetBuffer() / Release() operations reuse existing handles with zero allocations
 // - Buffers grow automatically to accommodate larger frames
-// - Put() returns buffers to the pool for future reuse
 // - Thread-safe with minimal lock contention
 type FramePool struct {
 	pool sync.Pool
@@ -58,13 +89,39 @@ func NewFramePool(defaultCapacity int) *FramePool {
 	}
 
 	fp.pool.New = func() any {
-		// Pre-allocate buffer with default capacity
-		buf := make([]byte, 0, fp.defaultCap)
+		// Pre-allocate buffer handle with default capacity.
 		fp.allocs.Add(1)
-		return &buf
+		return &PooledBuffer{
+			pool: fp,
+			data: make([]byte, 0, fp.defaultCap),
+		}
 	}
 
 	return fp
+}
+
+// GetBuffer retrieves a pooled buffer handle with length set to size.
+// Call Release on the returned *PooledBuffer when done to return it without heap allocations.
+func (fp *FramePool) GetBuffer(size uint32) *PooledBuffer {
+	fp.gets.Add(1)
+
+	pb := fp.pool.Get().(*PooledBuffer)
+	pb.pool = fp
+	pb.released = false
+
+	if cap(pb.data) < int(size) {
+		fp.resizes.Add(1)
+
+		newCap := int(size) * 2
+		if newCap < fp.defaultCap {
+			newCap = fp.defaultCap
+		}
+		pb.data = make([]byte, size, newCap)
+	} else {
+		pb.data = pb.data[:size]
+	}
+
+	return pb
 }
 
 // Get retrieves a buffer from the pool with at least the specified size.
@@ -79,28 +136,7 @@ func NewFramePool(defaultCapacity int) *FramePool {
 //	copy(buf, frameData)
 //	pool.Put(buf)
 func (fp *FramePool) Get(size uint32) []byte {
-	_, buf := fp.getPtr(size)
-	return buf
-}
-
-func (fp *FramePool) getPtr(size uint32) (*[]byte, []byte) {
-	fp.gets.Add(1)
-
-	bufPtr := fp.pool.Get().(*[]byte)
-
-	if cap(*bufPtr) < int(size) {
-		fp.resizes.Add(1)
-
-		newCap := int(size) * 2
-		if newCap < fp.defaultCap {
-			newCap = fp.defaultCap
-		}
-		*bufPtr = make([]byte, size, newCap)
-	} else {
-		*bufPtr = (*bufPtr)[:size]
-	}
-
-	return bufPtr, *bufPtr
+	return fp.GetBuffer(size).data
 }
 
 // Put returns a buffer to the pool for reuse.
@@ -121,18 +157,20 @@ func (fp *FramePool) Put(buf []byte) {
 	}
 
 	fp.puts.Add(1)
-	buf = buf[:0]
-	fp.pool.Put(&buf)
+	fp.pool.Put(&PooledBuffer{
+		pool: fp,
+		data: buf[:0],
+	})
 }
 
-func (fp *FramePool) putPtr(bufPtr *[]byte) {
-	if bufPtr == nil || *bufPtr == nil || cap(*bufPtr) == 0 {
+func (fp *FramePool) putBuffer(pb *PooledBuffer) {
+	if pb == nil || pb.data == nil || cap(pb.data) == 0 {
 		return
 	}
 
 	fp.puts.Add(1)
-	*bufPtr = (*bufPtr)[:0]
-	fp.pool.Put(bufPtr)
+	pb.data = pb.data[:0]
+	fp.pool.Put(pb)
 }
 
 // Stats returns current pool statistics for monitoring and debugging.

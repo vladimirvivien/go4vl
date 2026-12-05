@@ -619,3 +619,63 @@ func TestTemporaryErrorAndPollForEvent(t *testing.T) {
 		t.Fatalf("PollForEvent(EOS) = (%+v, %v)", ev, err)
 	}
 }
+
+func TestMPlaneInto_MockIoctl(t *testing.T) {
+	withMockIoctl(t, func(fd, req uintptr, arg unsafe.Pointer) sys.Errno {
+		switch req {
+		case cVIDIOC_QBUF, cVIDIOC_DQBUF:
+			b := (*cV4L2Buffer)(arg)
+			b.Sequence = 11
+			if IsMultiPlanar(b.Type) && b.Length > 0 {
+				planesPtr := *(*unsafe.Pointer)(unsafe.Pointer(&b.M[0]))
+				planes := unsafe.Slice((*cV4L2Plane)(planesPtr), b.Length)
+				for i := range planes {
+					planes[i].Bytesused = uint32(100 * (i + 1))
+					planes[i].Length = 4096
+					planes[i].Offset = uint32(i * 16)
+				}
+			}
+			return 0
+		default:
+			return sys.ENOTTY
+		}
+	})
+
+	dst := make([]Plane, 2)
+	dq, err := DequeueBufferMPlaneInto(3, IOTypeMMAP, BufTypeVideoCaptureMPlane, dst)
+	if err != nil {
+		t.Fatalf("DequeueBufferMPlaneInto() = %v", err)
+	}
+	if len(dq.Planes) != 2 || &dq.Planes[0] != &dst[0] {
+		t.Fatalf("DequeueBufferMPlaneInto did not reuse dst slice backing array")
+	}
+	if dq.Planes[0].BytesUsed != 100 || dq.Planes[1].BytesUsed != 200 || dq.Planes[1].DataOffset != 16 {
+		t.Fatalf("unexpected decoded planes: %+v", dq.Planes)
+	}
+
+	if _, err := DequeueBufferMPlaneInto(3, IOTypeMMAP, BufTypeVideoCaptureMPlane, nil); err == nil {
+		t.Fatalf("expected error for empty dst slice")
+	}
+	if _, err := DequeueBufferMPlaneInto(3, IOTypeMMAP, BufTypeVideoCaptureMPlane, make([]Plane, MaxPlanes+1)); err == nil {
+		t.Fatalf("expected error for oversized dst slice")
+	}
+	if _, err := DequeueBufferMPlaneInto(3, IOTypeMMAP, BufTypeVideoCapture, make([]Plane, 1)); err == nil {
+		t.Fatalf("expected error for single-planar bufType")
+	}
+
+	// QueueBufferWithInto supports aliasing dstPlanes == buf.Planes.
+	dst[0] = Plane{BytesUsed: 64, Length: 4096}
+	dst[1] = Plane{BytesUsed: 32, Length: 4096}
+	qBuf, err := QueueBufferWithInto(3, Buffer{
+		Index:  1,
+		Type:   BufTypeVideoOutputMPlane,
+		Memory: IOTypeMMAP,
+		Planes: dst,
+	}, dst)
+	if err != nil {
+		t.Fatalf("QueueBufferWithInto() = %v", err)
+	}
+	if len(qBuf.Planes) != 2 || &qBuf.Planes[0] != &dst[0] || qBuf.Planes[0].BytesUsed != 100 || qBuf.Planes[1].BytesUsed != 200 {
+		t.Fatalf("unexpected queued planes: %+v", qBuf.Planes)
+	}
+}

@@ -2,26 +2,73 @@ package device
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"iter"
-	"time"
+	"sync"
 
 	"github.com/vladimirvivien/go4vl/v4l2"
 	sys "golang.org/x/sys/unix"
 )
 
+type wakeHandle struct {
+	mu     sync.Mutex
+	fd     int
+	closed bool
+}
+
+func newWakeHandle() (*wakeHandle, error) {
+	fd, err := sys.Eventfd(0, sys.EFD_NONBLOCK|sys.EFD_CLOEXEC)
+	if err != nil {
+		return nil, err
+	}
+	return &wakeHandle{fd: fd}, nil
+}
+
+func (w *wakeHandle) wake() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	var buf [8]byte
+	binary.NativeEndian.PutUint64(buf[:], 1)
+	_, _ = sys.Write(w.fd, buf[:])
+}
+
+func (w *wakeHandle) drain() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	var buf [8]byte
+	_, _ = sys.Read(w.fd, buf[:])
+}
+
+func (w *wakeHandle) close() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	w.closed = true
+	_ = sys.Close(w.fd)
+}
+
 // Frames returns a zero-copy iterator over captured video frames.
 //
 // Each yielded *Frame points directly into the underlying MMAP, USERPTR, or
 // DMA-BUF buffer with zero per-frame heap allocations and no background
-// goroutines. The buffer is automatically re-queued to the driver (VIDIOC_QBUF)
-// immediately after each loop iteration finishes—including on continue, break,
-// return, or panic.
+// goroutines. It uses persistent eventfd-backed polling for zero-overhead
+// waiting and immediate context/Stop cancellation. The buffer is automatically
+// re-queued to the driver (VIDIOC_QBUF) immediately after each loop iteration
+// finishes—including on continue, break, return, or panic.
 //
-// Frame.Data is valid only for the duration of the current loop iteration.
-// Call frame.Clone() if you need to retain frame data beyond the iteration or
-// pass it to another goroutine.
+// Frame.Data and Frame.Planes (along with their slice backing storage) are valid
+// only for the duration of the current loop iteration. Call frame.Clone() if you
+// need to retain frame data beyond the iteration or pass it to another goroutine.
 //
 // Call Start(ctx) before ranging over Frames(ctx). Once Frames is used for a
 // Start/Stop cycle, GetFrames() cannot be used until Stop() is called.
@@ -59,8 +106,36 @@ func (d *Device) Frames(ctx context.Context) iter.Seq2[*Frame, error] {
 		bufType := d.BufferType()
 
 		isMPlane := v4l2.IsMultiPlanar(bufType)
+		if isMPlane && (d.numPlanes == 0 || d.numPlanes > v4l2.MaxPlanes) {
+			yield(nil, fmt.Errorf("device: Frames() invalid plane count %d", d.numPlanes))
+			return
+		}
+		if ctx.Err() != nil || !d.streaming.Load() {
+			return
+		}
+
+		w, err := newWakeHandle()
+		if err != nil {
+			yield(nil, fmt.Errorf("device: frames wake handle: %w", err))
+			return
+		}
+		d.framesWake.Store(w)
+		defer func() {
+			d.framesWake.CompareAndSwap(w, nil)
+			w.close()
+		}()
+
+		if ctx.Done() != nil {
+			stopCancel := context.AfterFunc(ctx, w.wake)
+			defer stopCancel()
+		}
+
 		var frame Frame
 		var planeSlices [v4l2.MaxPlanes][]byte
+		pollFDs := [2]sys.PollFd{
+			{Fd: int32(fd), Events: sys.POLLIN},
+			{Fd: int32(w.fd), Events: sys.POLLIN},
+		}
 		checkedOut := -1
 
 		// Ensure any checked-out buffer is returned to the driver even if the
@@ -72,33 +147,52 @@ func (d *Device) Frames(ctx context.Context) iter.Seq2[*Frame, error] {
 		}()
 
 		for {
-			if !d.streaming.Load() {
-				return
-			}
-			if err := ctx.Err(); err != nil {
+			if !d.streaming.Load() || ctx.Err() != nil {
 				return
 			}
 
-			ev, err := v4l2.Poll(ctx, fd, v4l2.PollIn, 50*time.Millisecond)
+			pollFDs[0].Revents = 0
+			pollFDs[1].Revents = 0
+			n, err := sys.Poll(pollFDs[:], -1)
 			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				if errors.Is(err, sys.EINTR) {
+					continue
+				}
+				if !d.streaming.Load() || ctx.Err() != nil {
 					return
 				}
 				yield(nil, fmt.Errorf("device: frames poll: %w", err))
 				return
 			}
-			if ev == 0 {
+			if !d.streaming.Load() || ctx.Err() != nil {
+				return
+			}
+			if pollFDs[1].Revents != 0 {
+				w.drain()
+				if !d.streaming.Load() || ctx.Err() != nil {
+					return
+				}
+			}
+			if n == 0 || pollFDs[0].Revents == 0 {
 				continue
 			}
+			ev := v4l2.PollEvent(uint16(pollFDs[0].Revents))
 			if ev&(v4l2.PollErr|v4l2.PollHup|v4l2.PollNVal) != 0 && ev&v4l2.PollIn == 0 {
 				yield(nil, fmt.Errorf("device: frames poll error event 0x%x", ev))
 				return
 			}
 
 			var buff v4l2.Buffer
-			if isMPlane {
-				buff, err = v4l2.DequeueBufferMPlane(fd, ioMemType, bufType, d.numPlanes)
-			} else {
+			switch {
+			case d.testDequeue != nil:
+				var dstPlanes []v4l2.Plane
+				if isMPlane {
+					dstPlanes = d.planesScratch[:d.numPlanes]
+				}
+				buff, err = d.testDequeue(bufType, dstPlanes)
+			case isMPlane:
+				buff, err = v4l2.DequeueBufferMPlaneInto(fd, ioMemType, bufType, d.planesScratch[:d.numPlanes])
+			default:
 				buff, err = v4l2.DequeueBuffer(fd, ioMemType, bufType)
 			}
 			if err != nil {

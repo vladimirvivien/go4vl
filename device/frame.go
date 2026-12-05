@@ -75,8 +75,8 @@ type Frame struct {
 	// pool is the FramePool this frame's buffer came from
 	pool *FramePool
 
-	// bufPtr holds the pooled slice header pointer so Release() returns it without allocating.
-	bufPtr *[]byte
+	// pooled holds the checked-out PooledBuffer handle so Release() returns it without allocating.
+	pooled *PooledBuffer
 
 	// released tracks whether Release() has been called
 	released bool
@@ -100,9 +100,9 @@ func (f *Frame) Release() {
 	}
 	f.released = true
 
-	if f.bufPtr != nil {
-		f.pool.putPtr(f.bufPtr)
-		f.bufPtr = nil
+	if f.pooled != nil {
+		f.pooled.Release()
+		f.pooled = nil
 	} else {
 		f.pool.Put(f.Data)
 	}

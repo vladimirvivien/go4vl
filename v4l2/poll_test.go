@@ -149,3 +149,34 @@ func TestPollerMultiFDAndCancel(t *testing.T) {
 		t.Fatalf("Remove: %v", err)
 	}
 }
+
+func BenchmarkPoller_WaitReady(b *testing.B) {
+	efd, err := sys.Eventfd(1, sys.EFD_NONBLOCK|sys.EFD_CLOEXEC)
+	if err != nil {
+		b.Fatalf("Eventfd: %v", err)
+	}
+	defer sys.Close(efd)
+
+	poller, err := NewPoller()
+	if err != nil {
+		b.Fatalf("NewPoller: %v", err)
+	}
+	defer poller.Close()
+
+	if err := poller.Add(uintptr(efd), PollIn); err != nil {
+		b.Fatalf("Poller.Add: %v", err)
+	}
+
+	var results [1]PollResult
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		n, err := poller.Wait(ctx, results[:], -1)
+		if err != nil || n != 1 {
+			b.Fatalf("Poller.Wait: n=%d err=%v", n, err)
+		}
+	}
+}

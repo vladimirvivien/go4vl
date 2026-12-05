@@ -107,6 +107,16 @@ type Device struct {
 
 	// outputStreamOn tracks whether VIDIOC_STREAMON has been called for streaming output mode.
 	outputStreamOn bool
+
+	// planesScratch reuses plane slice storage across hot-path MPLANE queue/dequeue calls.
+	planesScratch [v4l2.MaxPlanes]v4l2.Plane
+
+	// framesWake holds the active eventfd wake handle used by Frames(ctx) so Stop() can wake it immediately.
+	framesWake atomic.Pointer[wakeHandle]
+
+	// testDequeue and testQueue allow unit tests to simulate frame queue/dequeue without hardware ioctls.
+	testDequeue func(bufType v4l2.BufType, dstPlanes []v4l2.Plane) (v4l2.Buffer, error)
+	testQueue   func(idx uint32) error
 }
 
 // Open opens a V4L2 video device at the specified path and prepares it for use.
@@ -1762,8 +1772,14 @@ func (d *Device) initMPlaneBuffers() error {
 // queueBuffer enqueues buffer slot idx to the V4L2 driver according to the device's
 // configured memory I/O type (MMAP, USERPTR, or DMABUF) and buffer type (single or multi-planar).
 func (d *Device) queueBuffer(idx uint32) error {
+	if d.testQueue != nil {
+		return d.testQueue(idx)
+	}
 	if v4l2.IsMultiPlanar(d.bufType) {
-		planes := make([]v4l2.Plane, d.numPlanes)
+		if d.numPlanes == 0 || d.numPlanes > v4l2.MaxPlanes {
+			return fmt.Errorf("device: invalid plane count %d", d.numPlanes)
+		}
+		planes := d.planesScratch[:d.numPlanes]
 		for p := range d.numPlanes {
 			pl := v4l2.Plane{Length: uint32(len(d.buffersMPlane[idx][p]))}
 			switch d.config.ioType {
@@ -1776,12 +1792,12 @@ func (d *Device) queueBuffer(idx uint32) error {
 			}
 			planes[p] = pl
 		}
-		_, err := v4l2.QueueBufferWith(d.fd, v4l2.Buffer{
+		_, err := v4l2.QueueBufferWithInto(d.fd, v4l2.Buffer{
 			Index:  idx,
 			Type:   d.bufType,
 			Memory: d.config.ioType,
 			Planes: planes,
-		})
+		}, planes)
 		return err
 	}
 
@@ -1870,6 +1886,9 @@ func (d *Device) Stop() error {
 	// Signal goroutines to stop BEFORE waiting
 	// This ensures they see streaming=false and can exit cleanly
 	d.streaming.Store(false)
+	if w := d.framesWake.Load(); w != nil {
+		w.wake()
+	}
 
 	// Wait for capture goroutine to exit before unmapping buffers
 	// This prevents segfaults from accessing unmapped memory

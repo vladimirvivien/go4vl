@@ -4,10 +4,26 @@ import (
 	"encoding/binary"
 	"fmt"
 	"runtime"
+	"sync"
 	"unsafe"
 
 	sys "golang.org/x/sys/unix"
 )
+
+var cPlaneArrayPool = sync.Pool{
+	New: func() any {
+		return new([MaxPlanes]cV4L2Plane)
+	},
+}
+
+func getCPlaneArray() *[MaxPlanes]cV4L2Plane {
+	return cPlaneArrayPool.Get().(*[MaxPlanes]cV4L2Plane)
+}
+
+func putCPlaneArray(a *[MaxPlanes]cV4L2Plane, used int) {
+	clear(a[:used])
+	cPlaneArrayPool.Put(a)
+}
 
 // Streaming with Buffers
 // See https://www.kernel.org/doc/html/latest/userspace-api/media/v4l/buffer.html
@@ -245,6 +261,10 @@ func makeBuffer(v4l2Buf cV4L2Buffer) Buffer {
 }
 
 func makeBufferWithPlanes(v4l2Buf cV4L2Buffer, cPlanes []cV4L2Plane) Buffer {
+	return makeBufferWithPlanesInto(v4l2Buf, cPlanes, nil)
+}
+
+func makeBufferWithPlanesInto(v4l2Buf cV4L2Buffer, cPlanes []cV4L2Plane, dst []Plane) Buffer {
 	buf := Buffer{
 		Index:     v4l2Buf.Index,
 		Type:      v4l2Buf.Type,
@@ -260,12 +280,13 @@ func makeBufferWithPlanes(v4l2Buf cV4L2Buffer, cPlanes []cV4L2Plane) Buffer {
 		RequestFD: v4l2Buf.Fd,
 	}
 	if IsMultiPlanar(v4l2Buf.Type) && len(cPlanes) > 0 {
-		n := int(v4l2Buf.Length)
-		if n > len(cPlanes) {
-			n = len(cPlanes)
+		n := min(int(v4l2Buf.Length), len(cPlanes))
+		if cap(dst) >= n {
+			buf.Planes = dst[:n]
+		} else {
+			buf.Planes = make([]Plane, n)
 		}
-		buf.Planes = make([]Plane, n)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			buf.Planes[i] = Plane{
 				BytesUsed:  cPlanes[i].Bytesused,
 				Length:     cPlanes[i].Length,
@@ -543,9 +564,23 @@ func DequeueBuffer(fd uintptr, ioType IOType, bufType BufType) (Buffer, error) {
 	return makeBuffer(v4l2Buf), nil
 }
 
+// DequeueBufferMPlaneInto dequeues a multi-planar buffer (VIDIOC_DQBUF) into dst
+// without allocating a plane slice when len(dst) is in [1, MaxPlanes].
+// The returned Buffer.Planes aliases dst[:n].
+func DequeueBufferMPlaneInto(fd uintptr, ioType IOType, bufType BufType, dst []Plane) (Buffer, error) {
+	if len(dst) == 0 || len(dst) > MaxPlanes {
+		return Buffer{}, fmt.Errorf("buffer dequeue mplane: invalid plane count %d", len(dst))
+	}
+	return dequeueBufferMPlane(fd, ioType, bufType, uint32(len(dst)), dst)
+}
+
 // DequeueBufferMPlane dequeues a multi-planar buffer (VIDIOC_DQBUF) with space for numPlanes planes.
 // numPlanes must be in [1, MaxPlanes].
 func DequeueBufferMPlane(fd uintptr, ioType IOType, bufType BufType, numPlanes uint32) (Buffer, error) {
+	return dequeueBufferMPlane(fd, ioType, bufType, numPlanes, nil)
+}
+
+func dequeueBufferMPlane(fd uintptr, ioType IOType, bufType BufType, numPlanes uint32, dst []Plane) (Buffer, error) {
 	if !IsMultiPlanar(bufType) {
 		return Buffer{}, fmt.Errorf("buffer dequeue mplane: buffer type %d is not multi-planar", bufType)
 	}
@@ -553,26 +588,27 @@ func DequeueBufferMPlane(fd uintptr, ioType IOType, bufType BufType, numPlanes u
 		return Buffer{}, fmt.Errorf("buffer dequeue mplane: invalid plane count %d", numPlanes)
 	}
 
-	var cPlanesBuf [MaxPlanes]cV4L2Plane
-	cPlanes := cPlanesBuf[:numPlanes]
+	cPlanesArr := getCPlaneArray()
+	cPlanes := cPlanesArr[:numPlanes]
 	var pinner runtime.Pinner
-	pinner.Pin(&cPlanes[0])
-	defer func() {
-		pinner.Unpin()
-		runtime.KeepAlive(&cPlanesBuf)
-	}()
+	pinner.Pin(&cPlanesArr[0])
 
 	var v4l2Buf cV4L2Buffer
 	v4l2Buf.Type = bufType
 	v4l2Buf.Memory = ioType
 	v4l2Buf.Length = numPlanes
-	putUintptr(v4l2Buf.M[:], uintptr(unsafe.Pointer(&cPlanes[0])))
+	putUintptr(v4l2Buf.M[:], uintptr(unsafe.Pointer(&cPlanesArr[0])))
 
 	if err := send(fd, cVIDIOC_DQBUF, unsafe.Pointer(&v4l2Buf)); err != nil {
+		pinner.Unpin()
+		putCPlaneArray(cPlanesArr, int(numPlanes))
 		return Buffer{}, fmt.Errorf("buffer dequeue mplane: %w", err)
 	}
 
-	return makeBufferWithPlanes(v4l2Buf, cPlanes), nil
+	buf := makeBufferWithPlanesInto(v4l2Buf, cPlanes, dst)
+	pinner.Unpin()
+	putCPlaneArray(cPlanesArr, int(numPlanes))
+	return buf, nil
 }
 
 // StreamOnType starts streaming for the specified buffer type directly on fd (VIDIOC_STREAMON).
@@ -652,22 +688,23 @@ func QueryBuffer(fd uintptr, bufType BufType, ioType IOType, index uint32, numPl
 		if numPlanes == 0 || numPlanes > MaxPlanes {
 			return Buffer{}, fmt.Errorf("query buffer: invalid plane count %d", numPlanes)
 		}
-		var cPlanesBuf [MaxPlanes]cV4L2Plane
-		cPlanes := cPlanesBuf[:numPlanes]
+		cPlanesArr := getCPlaneArray()
+		cPlanes := cPlanesArr[:numPlanes]
 		var pinner runtime.Pinner
-		pinner.Pin(&cPlanes[0])
-		defer func() {
-			pinner.Unpin()
-			runtime.KeepAlive(&cPlanesBuf)
-		}()
+		pinner.Pin(&cPlanesArr[0])
 
 		v4l2Buf.Length = numPlanes
-		putUintptr(v4l2Buf.M[:], uintptr(unsafe.Pointer(&cPlanes[0])))
+		putUintptr(v4l2Buf.M[:], uintptr(unsafe.Pointer(&cPlanesArr[0])))
 
 		if err := send(fd, cVIDIOC_QUERYBUF, unsafe.Pointer(&v4l2Buf)); err != nil {
+			pinner.Unpin()
+			putCPlaneArray(cPlanesArr, int(numPlanes))
 			return Buffer{}, fmt.Errorf("query buffer: %w", err)
 		}
-		return makeBufferWithPlanes(v4l2Buf, cPlanes), nil
+		res := makeBufferWithPlanes(v4l2Buf, cPlanes)
+		pinner.Unpin()
+		putCPlaneArray(cPlanesArr, int(numPlanes))
+		return res, nil
 	}
 
 	if err := send(fd, cVIDIOC_QUERYBUF, unsafe.Pointer(&v4l2Buf)); err != nil {
@@ -679,17 +716,24 @@ func QueryBuffer(fd uintptr, bufType BufType, ioType IOType, index uint32, numPl
 // QueueBufferWith enqueues a buffer with full caller control over v4l2_buffer metadata and planes (VIDIOC_QBUF).
 // Supports both single-planar and multi-planar buffer types across MMAP, USERPTR, and DMABUF memory modes.
 func QueueBufferWith(fd uintptr, buf Buffer) (Buffer, error) {
-	return submitBufferIoctl(fd, cVIDIOC_QBUF, "buffer queue", buf)
+	return submitBufferIoctl(fd, cVIDIOC_QBUF, "buffer queue", buf, nil)
+}
+
+// QueueBufferWithInto enqueues a buffer (VIDIOC_QBUF) and writes returned multi-planar
+// descriptors into dstPlanes without allocating when cap(dstPlanes) >= len(buf.Planes).
+// dstPlanes may safely alias buf.Planes.
+func QueueBufferWithInto(fd uintptr, buf Buffer, dstPlanes []Plane) (Buffer, error) {
+	return submitBufferIoctl(fd, cVIDIOC_QBUF, "buffer queue", buf, dstPlanes)
 }
 
 // PrepareBuffer prepares a buffer for I/O off the hot path (VIDIOC_PREPARE_BUF), allowing
 // the driver to validate parameters and perform cache synchronization before VIDIOC_QBUF.
 // Supports both single-planar and multi-planar buffer types across MMAP, USERPTR, and DMABUF memory modes.
 func PrepareBuffer(fd uintptr, buf Buffer) (Buffer, error) {
-	return submitBufferIoctl(fd, cVIDIOC_PREPARE_BUF, "buffer prepare", buf)
+	return submitBufferIoctl(fd, cVIDIOC_PREPARE_BUF, "buffer prepare", buf, nil)
 }
 
-func submitBufferIoctl(fd, req uintptr, op string, buf Buffer) (Buffer, error) {
+func submitBufferIoctl(fd, req uintptr, op string, buf Buffer, dstPlanes []Plane) (Buffer, error) {
 	v4l2Buf := cV4L2Buffer{
 		Index:     buf.Index,
 		Type:      buf.Type,
@@ -705,11 +749,12 @@ func submitBufferIoctl(fd, req uintptr, op string, buf Buffer) (Buffer, error) {
 	}
 
 	if IsMultiPlanar(buf.Type) {
-		if len(buf.Planes) == 0 || len(buf.Planes) > MaxPlanes {
-			return Buffer{}, fmt.Errorf("%s: invalid plane count %d", op, len(buf.Planes))
+		n := len(buf.Planes)
+		if n == 0 || n > MaxPlanes {
+			return Buffer{}, fmt.Errorf("%s: invalid plane count %d", op, n)
 		}
-		var cPlanesBuf [MaxPlanes]cV4L2Plane
-		cPlanes := cPlanesBuf[:len(buf.Planes)]
+		cPlanesArr := getCPlaneArray()
+		cPlanes := cPlanesArr[:n]
 		for i, p := range buf.Planes {
 			cPlanes[i] = cV4L2Plane{
 				Bytesused: p.BytesUsed,
@@ -720,19 +765,20 @@ func submitBufferIoctl(fd, req uintptr, op string, buf Buffer) (Buffer, error) {
 		}
 
 		var pinner runtime.Pinner
-		pinner.Pin(&cPlanes[0])
-		defer func() {
-			pinner.Unpin()
-			runtime.KeepAlive(&cPlanesBuf)
-		}()
+		pinner.Pin(&cPlanesArr[0])
 
-		v4l2Buf.Length = uint32(len(cPlanes))
-		putUintptr(v4l2Buf.M[:], uintptr(unsafe.Pointer(&cPlanes[0])))
+		v4l2Buf.Length = uint32(n)
+		putUintptr(v4l2Buf.M[:], uintptr(unsafe.Pointer(&cPlanesArr[0])))
 
 		if err := send(fd, req, unsafe.Pointer(&v4l2Buf)); err != nil {
+			pinner.Unpin()
+			putCPlaneArray(cPlanesArr, n)
 			return Buffer{}, fmt.Errorf("%s: %w", op, err)
 		}
-		return makeBufferWithPlanes(v4l2Buf, cPlanes), nil
+		res := makeBufferWithPlanesInto(v4l2Buf, cPlanes, dstPlanes)
+		pinner.Unpin()
+		putCPlaneArray(cPlanesArr, n)
+		return res, nil
 	}
 
 	switch buf.Memory {
