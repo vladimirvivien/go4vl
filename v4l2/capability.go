@@ -2,6 +2,7 @@ package v4l2
 
 import (
 	"fmt"
+	"math/bits"
 	"unsafe"
 )
 
@@ -364,18 +365,29 @@ func (c Capability) IsDecoderSupported() bool {
 	return hasM2M && hasCapture
 }
 
+func capDescriptions(mask uint32) []CapabilityDesc {
+	if mask == 0 {
+		return nil
+	}
+	n := min(bits.OnesCount32(mask), len(Capabilities))
+	result := make([]CapabilityDesc, 0, n)
+	for _, cap := range Capabilities {
+		if mask&cap.Cap == cap.Cap {
+			result = append(result, cap)
+		}
+	}
+	if len(result) == 0 {
+		return nil
+	}
+	return result
+}
+
 // GetDriverCapDescriptions returns human-readable descriptions of all capabilities
 // supported by the physical device (from the Capabilities field).
 //
 // This includes all features the hardware supports, which may span multiple device nodes.
 func (c Capability) GetDriverCapDescriptions() []CapabilityDesc {
-	var result []CapabilityDesc
-	for _, cap := range Capabilities {
-		if c.Capabilities&cap.Cap == cap.Cap {
-			result = append(result, cap)
-		}
-	}
-	return result
+	return capDescriptions(c.Capabilities)
 }
 
 // GetDeviceCapDescriptions returns human-readable descriptions of capabilities
@@ -384,13 +396,7 @@ func (c Capability) GetDriverCapDescriptions() []CapabilityDesc {
 // Only valid when IsDeviceCapabilitiesProvided() returns true.
 // This shows what operations can be performed on the opened device node.
 func (c Capability) GetDeviceCapDescriptions() []CapabilityDesc {
-	var result []CapabilityDesc
-	for _, cap := range Capabilities {
-		if c.DeviceCapabilities&cap.Cap == cap.Cap {
-			result = append(result, cap)
-		}
-	}
-	return result
+	return capDescriptions(c.DeviceCapabilities)
 }
 
 // GetVersionInfo returns the driver version information decoded from the Version field.

@@ -69,12 +69,13 @@ func (d *Device) startFramesCapture() {
 					}
 
 					// Buffer has valid frame data - use pooled buffer
-					poolPtr, poolBuf := d.framePool.getPtr(buff.BytesUsed)
+					pb := d.framePool.GetBuffer(buff.BytesUsed)
+					poolBuf := pb.Bytes()
 
 					// Safety check: ensure buffers are still valid before accessing
 					if buff.Index >= uint32(len(d.buffers)) || d.buffers[buff.Index] == nil {
 						// Buffers have been unmapped, exit gracefully
-						d.framePool.putPtr(poolPtr)
+						pb.Release()
 						return
 					}
 
@@ -88,7 +89,7 @@ func (d *Device) startFramesCapture() {
 						Flags:     buff.Flags,
 						Index:     buff.Index,
 						pool:      d.framePool,
-						bufPtr:    poolPtr,
+						pooled:    pb,
 						released:  false,
 					}
 

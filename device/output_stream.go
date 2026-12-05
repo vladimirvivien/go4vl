@@ -114,6 +114,9 @@ func (d *Device) WriteFramePlanes(ctx context.Context, planes [][]byte) error {
 	if len(d.buffersMPlane) == 0 {
 		return fmt.Errorf("device: WriteFramePlanes() has no allocated buffers")
 	}
+	if d.numPlanes == 0 || d.numPlanes > v4l2.MaxPlanes {
+		return fmt.Errorf("device: invalid plane count %d", d.numPlanes)
+	}
 	if uint32(len(planes)) != d.numPlanes {
 		return fmt.Errorf("device: WriteFramePlanes() got %d planes, want %d", len(planes), d.numPlanes)
 	}
@@ -133,7 +136,7 @@ func (d *Device) WriteFramePlanes(ctx context.Context, planes [][]byte) error {
 			if ev == 0 {
 				continue
 			}
-			buf, err := v4l2.DequeueBufferMPlane(d.fd, d.config.ioType, d.bufType, d.numPlanes)
+			buf, err := v4l2.DequeueBufferMPlaneInto(d.fd, d.config.ioType, d.bufType, d.planesScratch[:d.numPlanes])
 			if err != nil {
 				if errors.Is(err, sys.EAGAIN) {
 					continue
@@ -145,7 +148,7 @@ func (d *Device) WriteFramePlanes(ctx context.Context, planes [][]byte) error {
 		}
 	}
 
-	qPlanes := make([]v4l2.Plane, d.numPlanes)
+	qPlanes := d.planesScratch[:d.numPlanes]
 	for p := range d.numPlanes {
 		dst := d.buffersMPlane[idx][p]
 		src := planes[p]
@@ -168,12 +171,12 @@ func (d *Device) WriteFramePlanes(ctx context.Context, planes [][]byte) error {
 		qPlanes[p] = pl
 	}
 
-	if _, err := v4l2.QueueBufferWith(d.fd, v4l2.Buffer{
+	if _, err := v4l2.QueueBufferWithInto(d.fd, v4l2.Buffer{
 		Index:  idx,
 		Type:   d.bufType,
 		Memory: d.config.ioType,
 		Planes: qPlanes,
-	}); err != nil {
+	}, qPlanes); err != nil {
 		return fmt.Errorf("device: mplane output queue: %w", err)
 	}
 	if d.outputQueued < uint32(len(d.buffersMPlane)) {

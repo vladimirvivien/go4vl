@@ -196,29 +196,59 @@ func BenchmarkFramePool_VaryingSizes(b *testing.B) {
 	}
 }
 
-// BenchmarkFramePool_GetPtr benchmarks the internal zero-allocation getPtr/putPtr
-// fast path used by capture_frames.go.
-func BenchmarkFramePool_GetPtr(b *testing.B) {
+// TestFramePool_GetBuffer tests zero-alloc PooledBuffer lifecycle, resize, and idempotency.
+func TestFramePool_GetBuffer(t *testing.T) {
+	pool := NewFramePool(256)
+
+	pb := pool.GetBuffer(128)
+	if pb == nil || len(pb.Bytes()) != 128 || cap(pb.Bytes()) < 128 {
+		t.Fatalf("unexpected GetBuffer(128): %+v", pb)
+	}
+	pb.Bytes()[0] = 0x5A
+	pb.Release()
+	// Repeated Release and nil calls must be safe no-ops.
+	pb.Release()
+	var nilPB *PooledBuffer
+	nilPB.Release()
+	if nilPB.Bytes() != nil || pb.Bytes() != nil {
+		t.Fatalf("expected nil Bytes() for nil/released PooledBuffer")
+	}
+
+	// Reuse and grow beyond defaultCap.
+	pb2 := pool.GetBuffer(512)
+	if len(pb2.Bytes()) != 512 || cap(pb2.Bytes()) < 512 {
+		t.Fatalf("unexpected GetBuffer(512): len=%d cap=%d", len(pb2.Bytes()), cap(pb2.Bytes()))
+	}
+	pb2.Release()
+
+	stats := pool.Stats()
+	if stats.Gets != 2 || stats.Puts != 2 || stats.Resizes != 1 || stats.Outstanding != 0 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+}
+
+// BenchmarkFramePool_GetBuffer benchmarks the zero-allocation GetBuffer/Release API.
+func BenchmarkFramePool_GetBuffer(b *testing.B) {
 	pool := NewFramePool(1024 * 1024)
 	b.ReportAllocs()
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		ptr, _ := pool.getPtr(614400)
-		pool.putPtr(ptr)
+		pb := pool.GetBuffer(614400)
+		pb.Release()
 	}
 }
 
-// BenchmarkFramePool_GetPtrParallel benchmarks concurrent access to getPtr/putPtr.
-func BenchmarkFramePool_GetPtrParallel(b *testing.B) {
+// BenchmarkFramePool_GetBufferParallel benchmarks concurrent access to GetBuffer/Release.
+func BenchmarkFramePool_GetBufferParallel(b *testing.B) {
 	pool := NewFramePool(1024 * 1024)
 	b.ReportAllocs()
 	b.ResetTimer()
 
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			ptr, _ := pool.getPtr(614400)
-			pool.putPtr(ptr)
+			buf := pool.GetBuffer(614400)
+			buf.Release()
 		}
 	})
 }
