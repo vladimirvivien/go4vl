@@ -609,6 +609,13 @@ func TestTemporaryErrorAndPollForEvent(t *testing.T) {
 	}
 
 	withMockIoctl(t, func(fd, req uintptr, arg unsafe.Pointer) sys.Errno {
+		return sys.ENOENT
+	})
+	if ev, err := PollForEvent(3); ev != nil || err != nil {
+		t.Fatalf("PollForEvent(ENOENT) = (%v, %v), want (nil, nil)", ev, err)
+	}
+
+	withMockIoctl(t, func(fd, req uintptr, arg unsafe.Pointer) sys.Errno {
 		ev := (*cV4L2Event)(arg)
 		ev.Type = EventEOS
 		ev.Sequence = 9

@@ -11,7 +11,12 @@ package v4l2
 //
 // See: https://www.kernel.org/doc/html/latest/userspace-api/media/v4l/vidioc-subscribe-event.html
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+
+	sys "golang.org/x/sys/unix"
+)
 
 // SubscribeSourceChangeEvent subscribes to source change events.
 // Source change events are critical for decoders to detect resolution changes.
@@ -156,8 +161,8 @@ func WaitForEvent(fd uintptr) (*Event, error) {
 func PollForEvent(fd uintptr) (*Event, error) {
 	event, err := DequeueEvent(fd)
 	if err != nil {
-		// EAGAIN means no event available - not an error
-		if IsTemporaryError(err) {
+		// Linux VIDIOC_DQEVENT returns ENOENT when no events remain; EAGAIN/EINTR are also non-fatal.
+		if errors.Is(err, sys.ENOENT) || IsTemporaryError(err) {
 			return nil, nil
 		}
 		return nil, err

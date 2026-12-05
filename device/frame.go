@@ -95,7 +95,7 @@ type Frame struct {
 //	processFrame(frame.Data)
 //	frame.Release()  // Always call when done
 func (f *Frame) Release() {
-	if f.released || f.pool == nil || f.Data == nil {
+	if f.released || f.pool == nil || (f.pooled == nil && f.Data == nil) {
 		return
 	}
 	f.released = true
@@ -107,6 +107,7 @@ func (f *Frame) Release() {
 		f.pool.Put(f.Data)
 	}
 	f.Data = nil
+	f.Planes = nil
 }
 
 // IsKeyFrame returns true if this frame is a keyframe (I-frame).

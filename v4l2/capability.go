@@ -339,30 +339,22 @@ func (c Capability) IsM2MMPlaneSupported() bool {
 	return c.GetCapabilities()&CapVideoMem2MemMPlane != 0
 }
 
-// IsEncoderSupported checks if the device can function as a video encoder.
-// Returns true if the device is an M2M device with video output capability.
-// Encoders accept raw video on the output queue and produce compressed video on the capture queue.
-//
-// Note: For stateful encoders, the output queue receives raw frames (NV12, I420, etc.)
-// and the capture queue produces compressed bitstream (H.264, HEVC, etc.).
+// IsEncoderSupported checks if the device exposes V4L2 memory-to-memory capability.
+// Standard Linux M2M codec drivers advertise CapVideoMem2Mem or CapVideoMem2MemMPlane
+// rather than standalone capture/output bits, which implies both OUTPUT and CAPTURE queues.
+// Determining whether an M2M node is an encoder vs. decoder requires inspecting its
+// enumerated compressed vs. raw formats on each queue.
 func (c Capability) IsEncoderSupported() bool {
-	caps := c.GetCapabilities()
-	hasM2M := caps&CapVideoMem2Mem != 0 || caps&CapVideoMem2MemMPlane != 0
-	hasOutput := caps&CapVideoOutput != 0 || caps&CapVideoOutputMPlane != 0
-	return hasM2M && hasOutput
+	return c.IsM2MSupported()
 }
 
-// IsDecoderSupported checks if the device can function as a video decoder.
-// Returns true if the device is an M2M device with video capture capability.
-// Decoders accept compressed video on the output queue and produce raw video on the capture queue.
-//
-// Note: For stateful decoders, the output queue receives compressed bitstream (H.264, HEVC, etc.)
-// and the capture queue produces raw frames (NV12, I420, etc.).
+// IsDecoderSupported checks if the device exposes V4L2 memory-to-memory capability.
+// Standard Linux M2M codec drivers advertise CapVideoMem2Mem or CapVideoMem2MemMPlane
+// rather than standalone capture/output bits, which implies both OUTPUT and CAPTURE queues.
+// Determining whether an M2M node is a decoder vs. encoder requires inspecting its
+// enumerated compressed vs. raw formats on each queue.
 func (c Capability) IsDecoderSupported() bool {
-	caps := c.GetCapabilities()
-	hasM2M := caps&CapVideoMem2Mem != 0 || caps&CapVideoMem2MemMPlane != 0
-	hasCapture := caps&CapVideoCapture != 0 || caps&CapVideoCaptureMPlane != 0
-	return hasM2M && hasCapture
+	return c.IsM2MSupported()
 }
 
 func capDescriptions(mask uint32) []CapabilityDesc {
