@@ -43,11 +43,12 @@ CGO_ENABLED=0 go build -o iter_capture ./examples/iter_capture
 |---|---|---|
 | `media_topology` | Traverse `/dev/media*` entities, interfaces, pads, and links (`MEDIA_IOC_G_TOPOLOGY`) | [media_topology](https://github.com/vladimirvivien/go4vl/tree/main/examples/media_topology) |
 | `subdev_pipeline` | Inspect `/dev/v4l-subdev*` pad formats, media-bus codes, and selections | [subdev_pipeline](https://github.com/vladimirvivien/go4vl/tree/main/examples/subdev_pipeline) |
-| `m2m_pipeline` | Dual-queue `v4l2.M2MSession` (`OUTPUT` + `CAPTURE`) multiplexed with `v4l2.Poller` | [m2m_pipeline](https://github.com/vladimirvivien/go4vl/tree/main/examples/m2m_pipeline) |
+| `m2m_pipeline` | Low-level dual-queue `v4l2.M2MSession` frame transform pipeline multiplexed with `v4l2.Poller` | [m2m_pipeline](https://github.com/vladimirvivien/go4vl/tree/main/examples/m2m_pipeline) |
+| `m2m_codec` | High-level stateful M2M encode and decode round-trip using `device.OpenEncoder` and `device.OpenDecoder` | [m2m_codec](https://github.com/vladimirvivien/go4vl/tree/main/examples/m2m_codec) |
 | `media_request` | Allocate, reinitialize, and bind `MediaRequest` FDs for stateless codecs | [media_request](https://github.com/vladimirvivien/go4vl/tree/main/examples/media_request) |
 | `stateless_hevc` | Validate stateless HEVC `SPS`/`PPS`/`DecodeParams` controls on `MediaRequest` | [stateless_hevc](https://github.com/vladimirvivien/go4vl/tree/main/examples/stateless_hevc) |
-| `h264_encoder` | Stateful hardware H.264 encoder pipeline (`device.OpenEncoder`) | [h264_encoder](https://github.com/vladimirvivien/go4vl/tree/main/examples/h264_encoder) |
-| `h264_decoder` | Stateful hardware H.264 decoder pipeline (`device.OpenDecoder`) | [h264_decoder](https://github.com/vladimirvivien/go4vl/tree/main/examples/h264_decoder) |
+| `h264_encoder` | Stateful hardware H.264 encoder pipeline (`device.OpenEncoder`) with camera or synthetic input | [h264_encoder](https://github.com/vladimirvivien/go4vl/tree/main/examples/h264_encoder) |
+| `h264_decoder` | Stateful hardware H.264 decoder pipeline (`device.OpenDecoder`) with `Drain()` and resolution changes | [h264_decoder](https://github.com/vladimirvivien/go4vl/tree/main/examples/h264_decoder) |
 
 ## Controls, inputs/outputs, tuners & webcams
 
