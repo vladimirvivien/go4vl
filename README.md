@@ -186,7 +186,7 @@ for frame, err := range dev.Frames(ctx) {
 
 ## Examples
 
-The [`examples/`](./examples/README.md) directory ships over 40 runnable programs—including `iter_capture`, `iter_snapshot`, `mplane_device`, `video_output`, `m2m_pipeline`, `mplane_capture`, `meta_capture`, `selection_crop`, `media_topology`, `subdev_pipeline`, `media_request`, `stateless_hevc`, `h264_encoder`, `h264_decoder`, `simplecam`, and `webcam`.
+The [`examples/`](./examples/README.md) directory ships over 40 runnable programs—including `iter_capture`, `iter_snapshot`, `mplane_device`, `video_output`, `m2m_codec`, `m2m_pipeline`, `mplane_capture`, `meta_capture`, `selection_crop`, `media_topology`, `subdev_pipeline`, `media_request`, `stateless_hevc`, `h264_encoder`, `h264_decoder`, `simplecam`, and `webcam`.
 
 Browse categorized listings on the [Examples page](https://vladimirvivien.github.io/go4vl/examples/) or in [examples/README.md](./examples/README.md).
 
