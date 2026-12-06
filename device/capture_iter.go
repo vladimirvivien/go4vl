@@ -110,7 +110,7 @@ func (d *Device) Frames(ctx context.Context) iter.Seq2[*Frame, error] {
 			yield(nil, fmt.Errorf("device: Frames() invalid plane count %d", d.numPlanes))
 			return
 		}
-		if ctx.Err() != nil || !d.streaming.Load() {
+		if ctx.Err() != nil || !d.streaming.Load() || d.captureStopped.Load() {
 			return
 		}
 
@@ -147,7 +147,7 @@ func (d *Device) Frames(ctx context.Context) iter.Seq2[*Frame, error] {
 		}()
 
 		for {
-			if !d.streaming.Load() || ctx.Err() != nil {
+			if !d.streaming.Load() || d.captureStopped.Load() || ctx.Err() != nil {
 				return
 			}
 
@@ -158,18 +158,18 @@ func (d *Device) Frames(ctx context.Context) iter.Seq2[*Frame, error] {
 				if errors.Is(err, sys.EINTR) {
 					continue
 				}
-				if !d.streaming.Load() || ctx.Err() != nil {
+				if !d.streaming.Load() || d.captureStopped.Load() || ctx.Err() != nil {
 					return
 				}
 				yield(nil, fmt.Errorf("device: frames poll: %w", err))
 				return
 			}
-			if !d.streaming.Load() || ctx.Err() != nil {
+			if !d.streaming.Load() || d.captureStopped.Load() || ctx.Err() != nil {
 				return
 			}
 			if pollFDs[1].Revents != 0 {
 				w.drain()
-				if !d.streaming.Load() || ctx.Err() != nil {
+				if !d.streaming.Load() || d.captureStopped.Load() || ctx.Err() != nil {
 					return
 				}
 			}
@@ -203,7 +203,7 @@ func (d *Device) Frames(ctx context.Context) iter.Seq2[*Frame, error] {
 				return
 			}
 
-			if !d.streaming.Load() {
+			if !d.streaming.Load() || d.captureStopped.Load() {
 				return
 			}
 			if isMPlane {
@@ -273,7 +273,7 @@ func (d *Device) Frames(ctx context.Context) iter.Seq2[*Frame, error] {
 				checkedOut = -1
 			}
 
-			if !d.streaming.Load() {
+			if !d.streaming.Load() || d.captureStopped.Load() {
 				return
 			}
 			if err := d.queueBuffer(buff.Index); err != nil {

@@ -645,3 +645,66 @@ func TestCapabilityConstants(t *testing.T) {
 		})
 	}
 }
+
+// TestCapability_M2MAndCodecSupport verifies M2M capability detection across
+// single-planar M2M, multi-planar M2M (with DeviceCapabilities), and capture-only nodes.
+func TestCapability_M2MAndCodecSupport(t *testing.T) {
+	tests := []struct {
+		name           string
+		cap            Capability
+		wantM2M        bool
+		wantM2MMPlane  bool
+		wantEncoderCap bool
+		wantDecoderCap bool
+	}{
+		{
+			name: "single-planar M2M",
+			cap: Capability{
+				Capabilities: CapVideoMem2Mem | CapStreaming,
+			},
+			wantM2M:        true,
+			wantM2MMPlane:  false,
+			wantEncoderCap: true,
+			wantDecoderCap: true,
+		},
+		{
+			name: "multi-planar M2M with DeviceCapabilities",
+			cap: Capability{
+				Capabilities:       CapVideoMem2MemMPlane | CapExtendedPixFormat | CapStreaming | CapDeviceCapabilities,
+				DeviceCapabilities: CapVideoMem2MemMPlane | CapExtendedPixFormat | CapStreaming,
+			},
+			wantM2M:        true,
+			wantM2MMPlane:  true,
+			wantEncoderCap: true,
+			wantDecoderCap: true,
+		},
+		{
+			name: "capture-only non-M2M device",
+			cap: Capability{
+				Capabilities:       CapVideoCapture | CapStreaming | CapDeviceCapabilities,
+				DeviceCapabilities: CapVideoCapture | CapStreaming,
+			},
+			wantM2M:        false,
+			wantM2MMPlane:  false,
+			wantEncoderCap: false,
+			wantDecoderCap: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cap.IsM2MSupported(); got != tt.wantM2M {
+				t.Errorf("IsM2MSupported() = %v, want %v", got, tt.wantM2M)
+			}
+			if got := tt.cap.IsM2MMPlaneSupported(); got != tt.wantM2MMPlane {
+				t.Errorf("IsM2MMPlaneSupported() = %v, want %v", got, tt.wantM2MMPlane)
+			}
+			if got := tt.cap.IsEncoderSupported(); got != tt.wantEncoderCap {
+				t.Errorf("IsEncoderSupported() = %v, want %v", got, tt.wantEncoderCap)
+			}
+			if got := tt.cap.IsDecoderSupported(); got != tt.wantDecoderCap {
+				t.Errorf("IsDecoderSupported() = %v, want %v", got, tt.wantDecoderCap)
+			}
+		})
+	}
+}

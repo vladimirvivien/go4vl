@@ -3,9 +3,13 @@
 package test
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"testing"
+	"time"
 
+	"github.com/vladimirvivien/go4vl/device"
 	"github.com/vladimirvivien/go4vl/v4l2"
 )
 
@@ -15,6 +19,34 @@ var codecDevicePaths = []string{
 	"/dev/video11", // Raspberry Pi encoder
 	"/dev/video0",  // Rockchip decoder
 	"/dev/video1",  // Rockchip encoder
+}
+
+func hasCompressedFormat(fd uintptr, bufType v4l2.BufType) bool {
+	descs, err := v4l2.GetAllFormatDescriptionsByType(fd, bufType)
+	if err != nil {
+		return false
+	}
+	for _, d := range descs {
+		if d.Flags&v4l2.FmtDescFlagCompressed != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyCodecNode(fd uintptr, cap v4l2.Capability) (isEncoder, isDecoder bool) {
+	if !cap.IsM2MSupported() {
+		return false, false
+	}
+	outType := v4l2.BufTypeVideoOutput
+	capType := v4l2.BufTypeVideoCapture
+	if cap.IsM2MMPlaneSupported() {
+		outType = v4l2.BufTypeVideoOutputMPlane
+		capType = v4l2.BufTypeVideoCaptureMPlane
+	}
+	outCompressed := hasCompressedFormat(fd, outType)
+	capCompressed := hasCompressedFormat(fd, capType)
+	return !outCompressed && capCompressed, outCompressed && !capCompressed
 }
 
 // findCodecDevice searches for a codec device
@@ -32,15 +64,18 @@ func findCodecDevice(t *testing.T, wantEncoder bool) string {
 		}
 
 		cap, err := v4l2.GetCapability(fd)
-		v4l2.CloseDevice(fd)
 		if err != nil {
+			v4l2.CloseDevice(fd)
 			continue
 		}
 
-		if wantEncoder && cap.IsEncoderSupported() {
+		isEnc, isDec := classifyCodecNode(fd, cap)
+		v4l2.CloseDevice(fd)
+
+		if wantEncoder && isEnc {
 			return path
 		}
-		if !wantEncoder && cap.IsDecoderSupported() {
+		if !wantEncoder && isDec {
 			return path
 		}
 	}
@@ -125,7 +160,6 @@ func TestCodec_EncoderCommands(t *testing.T) {
 	}
 	defer v4l2.CloseDevice(fd)
 
-	// Test TRY_ENCODER_CMD for each command
 	commands := []struct {
 		name string
 		cmd  uint32
@@ -141,7 +175,6 @@ func TestCodec_EncoderCommands(t *testing.T) {
 			cmd := v4l2.NewEncoderCmd(tc.cmd)
 			err := v4l2.TryEncoderCmd(fd, cmd)
 			if err != nil {
-				// Some drivers don't support TRY_ENCODER_CMD - not a failure
 				t.Logf("TRY_ENCODER_CMD %s: %v (may not be supported)", tc.name, err)
 			} else {
 				t.Logf("TRY_ENCODER_CMD %s: supported", tc.name)
@@ -163,7 +196,6 @@ func TestCodec_DecoderCommands(t *testing.T) {
 	}
 	defer v4l2.CloseDevice(fd)
 
-	// Test TRY_DECODER_CMD for each command
 	commands := []struct {
 		name string
 		cmd  uint32
@@ -180,7 +212,6 @@ func TestCodec_DecoderCommands(t *testing.T) {
 			cmd := v4l2.NewDecoderCmd(tc.cmd)
 			err := v4l2.TryDecoderCmd(fd, cmd)
 			if err != nil {
-				// Some drivers don't support TRY_DECODER_CMD - not a failure
 				t.Logf("TRY_DECODER_CMD %s: %v (may not be supported)", tc.name, err)
 			} else {
 				t.Logf("TRY_DECODER_CMD %s: supported", tc.name)
@@ -191,12 +222,9 @@ func TestCodec_DecoderCommands(t *testing.T) {
 
 // TestCodec_StateMachineTransitions tests the codec state machine
 func TestCodec_StateMachineTransitions(t *testing.T) {
-	// This test doesn't require hardware
-
 	t.Run("Encoder", func(t *testing.T) {
 		sm := v4l2.NewCodecStateMachine(v4l2.CodecTypeEncoder)
 
-		// Valid transition sequence
 		steps := []struct {
 			action string
 			fn     func() error
@@ -223,7 +251,6 @@ func TestCodec_StateMachineTransitions(t *testing.T) {
 	t.Run("Decoder", func(t *testing.T) {
 		sm := v4l2.NewCodecStateMachine(v4l2.CodecTypeDecoder)
 
-		// Test decoder-specific flush
 		sm.Initialize()
 		sm.Start()
 
@@ -245,7 +272,6 @@ func TestCodec_StateMachineTransitions(t *testing.T) {
 
 // TestCodec_FormatHelpers tests M2M format helper functions
 func TestCodec_FormatHelpers(t *testing.T) {
-	// Test with any codec device (encoder or decoder)
 	codecPath := findCodecDevice(t, true)
 	if codecPath == "" {
 		codecPath = findCodecDevice(t, false)
@@ -260,7 +286,22 @@ func TestCodec_FormatHelpers(t *testing.T) {
 	}
 	defer v4l2.CloseDevice(fd)
 
+	cap, err := v4l2.GetCapability(fd)
+	if err != nil {
+		t.Fatalf("Failed to get capability: %v", err)
+	}
+
 	t.Run("GetOutputFormat", func(t *testing.T) {
+		if cap.IsM2MMPlaneSupported() {
+			mfmt, err := v4l2.GetPixFormatMPlane(fd, v4l2.BufTypeVideoOutputMPlane)
+			if err != nil {
+				t.Logf("GetPixFormatMPlane(OUTPUT): %v", err)
+			} else {
+				t.Logf("Output format (MPLANE): %dx%d, %s, planes=%d",
+					mfmt.Width, mfmt.Height, v4l2.PixelFormats[mfmt.PixelFormat], mfmt.NumPlanes)
+			}
+			return
+		}
 		fmt, err := v4l2.GetPixFormatOutput(fd)
 		if err != nil {
 			t.Logf("GetPixFormatOutput: %v (may not be configured yet)", err)
@@ -271,6 +312,16 @@ func TestCodec_FormatHelpers(t *testing.T) {
 	})
 
 	t.Run("GetCaptureFormat", func(t *testing.T) {
+		if cap.IsM2MMPlaneSupported() {
+			mfmt, err := v4l2.GetPixFormatMPlane(fd, v4l2.BufTypeVideoCaptureMPlane)
+			if err != nil {
+				t.Logf("GetPixFormatMPlane(CAPTURE): %v", err)
+			} else {
+				t.Logf("Capture format (MPLANE): %dx%d, %s, planes=%d",
+					mfmt.Width, mfmt.Height, v4l2.PixelFormats[mfmt.PixelFormat], mfmt.NumPlanes)
+			}
+			return
+		}
 		fmt, err := v4l2.GetPixFormatCapture(fd)
 		if err != nil {
 			t.Logf("GetPixFormatCapture: %v (may not be configured yet)", err)
@@ -283,7 +334,7 @@ func TestCodec_FormatHelpers(t *testing.T) {
 
 // TestCodec_EventHelpers tests codec event helper functions
 func TestCodec_EventHelpers(t *testing.T) {
-	codecPath := findCodecDevice(t, false) // Prefer decoder for source change events
+	codecPath := findCodecDevice(t, false)
 	if codecPath == "" {
 		codecPath = findCodecDevice(t, true)
 	}
@@ -316,4 +367,183 @@ func TestCodec_EventHelpers(t *testing.T) {
 			v4l2.UnsubscribeEOSEvent(fd)
 		}
 	})
+}
+
+func TestCodec_EncoderDecoderPipeline(t *testing.T) {
+	encoderPath := findCodecDevice(t, true)
+	if encoderPath == "" {
+		t.Skip("No hardware encoder device found - skipping pipeline test")
+	}
+
+	enc, err := device.OpenEncoder(encoderPath, device.EncoderConfig{
+		InputFormat: v4l2.PixFormat{
+			Width:       320,
+			Height:      240,
+			PixelFormat: v4l2.PixelFmtYUV420,
+		},
+		OutputFormat: v4l2.PixFormat{
+			PixelFormat: v4l2.PixelFmtH264,
+		},
+		Bitrate:           500000,
+		InputBufferCount:  4,
+		OutputBufferCount: 4,
+	})
+	if err != nil {
+		t.Fatalf("OpenEncoder(%s): %v", encoderPath, err)
+	}
+	defer enc.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	if err := enc.Start(ctx); err != nil {
+		t.Fatalf("Encoder.Start: %v", err)
+	}
+
+	inFmt := enc.GetInputFormat()
+	frameSize := int(inFmt.SizeImage)
+	if frameSize == 0 {
+		frameSize = int(inFmt.Width) * int(inFmt.Height) * 3 / 2
+	}
+
+	const numFrames = 10
+	go func() {
+		for i := range numFrames {
+			raw := make([]byte, frameSize)
+			for j := 0; j < len(raw); j++ {
+				raw[j] = byte((i*17 + j) % 251)
+			}
+			select {
+			case enc.GetInput() <- raw:
+			case <-ctx.Done():
+				return
+			}
+		}
+		close(enc.GetInput())
+	}()
+
+	var h264Stream []byte
+	var chunks [][]byte
+	encOutCh := enc.GetOutput()
+	encErrCh := enc.GetError()
+readEnc:
+	for {
+		select {
+		case chunk, ok := <-encOutCh:
+			if !ok {
+				break readEnc
+			}
+			chunks = append(chunks, chunk)
+			h264Stream = append(h264Stream, chunk...)
+		case err, ok := <-encErrCh:
+			if !ok {
+				encErrCh = nil
+				continue
+			}
+			if err != nil {
+				t.Fatalf("Encoder error: %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out encoding frames: %v", ctx.Err())
+		}
+	}
+
+	if len(h264Stream) == 0 {
+		t.Fatal("expected non-empty H.264 encoded stream")
+	}
+	if !bytes.Contains(h264Stream, []byte{0x00, 0x00, 0x00, 0x01}) && !bytes.Contains(h264Stream, []byte{0x00, 0x00, 0x01}) {
+		t.Fatalf("encoded stream missing H.264 Annex-B start code (%d bytes)", len(h264Stream))
+	}
+	t.Logf("Encoded %d frames into %d chunks (%d bytes H.264)", numFrames, len(chunks), len(h264Stream))
+
+	if err := enc.Stop(); err != nil {
+		t.Fatalf("Encoder.Stop #1: %v", err)
+	}
+	if err := enc.Stop(); err != nil {
+		t.Fatalf("Encoder.Stop #2: %v", err)
+	}
+
+	decoderPath := findCodecDevice(t, false)
+	if decoderPath == "" {
+		return
+	}
+
+	dec, err := device.OpenDecoder(decoderPath, device.DecoderConfig{
+		InputFormat: v4l2.PixFormat{
+			PixelFormat: v4l2.PixelFmtH264,
+			SizeImage:   uint32(len(h264Stream) + 4096),
+		},
+		OutputFormat: v4l2.PixFormat{
+			PixelFormat: v4l2.PixelFmtYUV420,
+		},
+		InputBufferCount:  4,
+		OutputBufferCount: 4,
+	})
+	if err != nil {
+		t.Fatalf("OpenDecoder(%s): %v", decoderPath, err)
+	}
+	defer dec.Close()
+
+	decCtx, decCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer decCancel()
+
+	if err := dec.Start(decCtx); err != nil {
+		t.Fatalf("Decoder.Start: %v", err)
+	}
+
+	go func() {
+		for _, ch := range chunks {
+			select {
+			case dec.GetInput() <- ch:
+			case <-decCtx.Done():
+				return
+			}
+		}
+		_ = dec.Drain()
+	}()
+
+	decodedFrames := 0
+	decOutCh := dec.GetOutput()
+	decResCh := dec.GetResolutionChanges()
+	decErrCh := dec.GetError()
+readDec:
+	for {
+		select {
+		case frame, ok := <-decOutCh:
+			if !ok {
+				break readDec
+			}
+			if len(frame) > 0 {
+				decodedFrames++
+			}
+		case chg, ok := <-decResCh:
+			if !ok {
+				decResCh = nil
+				continue
+			}
+			t.Logf("Decoder resolution change: %dx%d (fmt=0x%x)", chg.Width, chg.Height, chg.PixelFormat)
+		case err, ok := <-decErrCh:
+			if !ok {
+				decErrCh = nil
+				continue
+			}
+			if err != nil {
+				t.Fatalf("Decoder error: %v", err)
+			}
+		case <-decCtx.Done():
+			t.Fatalf("timed out decoding stream: %v", decCtx.Err())
+		}
+	}
+
+	if decodedFrames == 0 {
+		t.Fatal("expected at least 1 decoded frame from hardware decoder")
+	}
+	t.Logf("Decoded %d raw frames", decodedFrames)
+
+	if err := dec.Stop(); err != nil {
+		t.Fatalf("Decoder.Stop #1: %v", err)
+	}
+	if err := dec.Stop(); err != nil {
+		t.Fatalf("Decoder.Stop #2: %v", err)
+	}
 }

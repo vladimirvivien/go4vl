@@ -156,11 +156,15 @@ func (m *M2MSession) setupQueue(q *M2MQueue, cfg M2MQueueConfig) error {
 
 	if cfg.Memory == IOTypeMMAP {
 		planes := make([][][]byte, req.Count)
+		rollbackQueue := func() {
+			_ = m.unmapQueuePlanes(planes)
+			_, _ = RequestBuffersForType(m.fd, cfg.BufType, cfg.Memory, 0)
+			q.Count = 0
+		}
 		for i := uint32(0); i < req.Count; i++ {
 			buf, err := QueryBuffer(m.fd, cfg.BufType, cfg.Memory, i, numPlanes)
 			if err != nil {
-				_ = m.unmapQueuePlanes(planes)
-				_, _ = RequestBuffersForType(m.fd, cfg.BufType, cfg.Memory, 0)
+				rollbackQueue()
 				return fmt.Errorf("m2m setup queue: query buffer %d: %w", i, err)
 			}
 			if IsMultiPlanar(cfg.BufType) {
@@ -169,8 +173,7 @@ func (m *M2MSession) setupQueue(q *M2MQueue, cfg M2MQueueConfig) error {
 					mapped, err := MapMemoryBuffer(m.fd, int64(pl.Info.MemOffset), int(pl.Length))
 					if err != nil {
 						planes[i] = bufPlanes
-						_ = m.unmapQueuePlanes(planes)
-						_, _ = RequestBuffersForType(m.fd, cfg.BufType, cfg.Memory, 0)
+						rollbackQueue()
 						return fmt.Errorf("m2m setup queue: map buffer %d plane %d: %w", i, p, err)
 					}
 					bufPlanes[p] = mapped
@@ -179,8 +182,7 @@ func (m *M2MSession) setupQueue(q *M2MQueue, cfg M2MQueueConfig) error {
 			} else {
 				mapped, err := MapMemoryBuffer(m.fd, int64(buf.Info.Offset), int(buf.Length))
 				if err != nil {
-					_ = m.unmapQueuePlanes(planes)
-					_, _ = RequestBuffersForType(m.fd, cfg.BufType, cfg.Memory, 0)
+					rollbackQueue()
 					return fmt.Errorf("m2m setup queue: map buffer %d: %w", i, err)
 				}
 				planes[i] = [][]byte{mapped}

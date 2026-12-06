@@ -106,12 +106,12 @@ func TestStartFramesCapture_ContextCancellation(t *testing.T) {
 		fd:          fd,
 		bufType:     v4l2.BufTypeVideoCapture,
 		config:      config{ioType: v4l2.IOTypeMMAP, bufSize: 2},
-		startCtx:    ctx,
 		captureDone: make(chan struct{}),
 		framePool:   NewFramePool(4),
 	}
 	dev.streaming.Store(true)
 	dev.streamingMode.Store(2)
+	dev.initCaptureLifecycle(ctx)
 
 	dev.startFramesCapture()
 
@@ -156,12 +156,14 @@ func TestEncoderAndDecoder_ValidationAndAccessors(t *testing.T) {
 
 	t.Run("Encoder_Accessors", func(t *testing.T) {
 		enc := &Encoder{
-			inputFormat:  v4l2.PixFormat{Width: 640, Height: 480, PixelFormat: v4l2.PixelFmtNV12},
-			outputFormat: v4l2.PixFormat{Width: 640, Height: 480, PixelFormat: v4l2.PixelFmtH264},
-			inputChan:    make(chan []byte, 1),
-			outputChan:   make(chan []byte, 1),
-			errorChan:    make(chan error, 1),
-			stateMachine: v4l2.NewCodecStateMachine(v4l2.CodecTypeEncoder),
+			codec: &m2mCodec{
+				inputFormat:  v4l2.PixFormat{Width: 640, Height: 480, PixelFormat: v4l2.PixelFmtNV12},
+				outputFormat: v4l2.PixFormat{Width: 640, Height: 480, PixelFormat: v4l2.PixelFmtH264},
+				inputChan:    make(chan []byte, 1),
+				outputChan:   make(chan []byte, 1),
+				errorChan:    make(chan error, 1),
+				stateMachine: v4l2.NewCodecStateMachine(v4l2.CodecTypeEncoder),
+			},
 		}
 		if enc.GetInput() == nil || enc.GetOutput() == nil || enc.GetError() == nil {
 			t.Error("expected non-nil encoder channels")
@@ -182,13 +184,16 @@ func TestEncoderAndDecoder_ValidationAndAccessors(t *testing.T) {
 
 	t.Run("Decoder_Accessors", func(t *testing.T) {
 		dec := &Decoder{
-			inputFormat:   v4l2.PixFormat{PixelFormat: v4l2.PixelFmtH264},
-			outputFormat:  v4l2.PixFormat{PixelFormat: v4l2.PixelFmtNV12},
-			inputChan:     make(chan []byte, 1),
-			outputChan:    make(chan []byte, 1),
-			errorChan:     make(chan error, 1),
-			resChangeChan: make(chan ResolutionChange, 1),
-			stateMachine:  v4l2.NewCodecStateMachine(v4l2.CodecTypeDecoder),
+			codec: &m2mCodec{
+				isDecoder:     true,
+				inputFormat:   v4l2.PixFormat{PixelFormat: v4l2.PixelFmtH264},
+				outputFormat:  v4l2.PixFormat{PixelFormat: v4l2.PixelFmtNV12},
+				inputChan:     make(chan []byte, 1),
+				outputChan:    make(chan []byte, 1),
+				errorChan:     make(chan error, 1),
+				resChangeChan: make(chan ResolutionChange, 1),
+				stateMachine:  v4l2.NewCodecStateMachine(v4l2.CodecTypeDecoder),
+			},
 		}
 		if dec.GetInput() == nil || dec.GetOutput() == nil || dec.GetError() == nil || dec.GetResolutionChanges() == nil {
 			t.Error("expected non-nil decoder channels")
